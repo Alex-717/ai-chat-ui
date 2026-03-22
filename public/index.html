@@ -1,0 +1,363 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8">
+  <title>AI Chat Streaming Demo</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #f5f5f5;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 24px;
+    }
+
+    h2 { margin-bottom: 16px; color: #333; }
+
+    #chat {
+      width: 100%;
+      max-width: 760px;
+      flex: 1;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      padding-bottom: 16px;
+    }
+
+    /* 用户气泡 */
+    .msg-user {
+      align-self: flex-end;
+      background: #4f46e5;
+      color: white;
+      padding: 10px 16px;
+      border-radius: 18px 18px 4px 18px;
+      max-width: 70%;
+      line-height: 1.5;
+    }
+
+    /* AI 回答容器 */
+    .msg-ai {
+      align-self: flex-start;
+      max-width: 85%;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    /* 思考块：折叠显示 */
+    .thinking-block {
+      background: #fef3c7;
+      border: 1px solid #fde68a;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .thinking-header {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 12px;
+      cursor: pointer;
+      user-select: none;
+      font-size: 13px;
+      color: #92400e;
+      font-weight: 500;
+    }
+
+    .thinking-header:hover { background: #fde68a44; }
+
+    /* 旋转动画：思考中的图标 */
+    .thinking-icon {
+      width: 14px;
+      height: 14px;
+      border: 2px solid #d97706;
+      border-top-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+    }
+
+    .thinking-icon.done {
+      border: none;
+      animation: none;
+    }
+
+    .thinking-icon.done::before { content: '✓'; color: #059669; font-size: 12px; }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
+    .thinking-content {
+      padding: 0 12px 10px;
+      font-size: 13px;
+      color: #78350f;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      display: none; /* 默认折叠 */
+    }
+
+    .thinking-content.visible { display: block; }
+
+    /* 正文气泡 */
+    .text-block {
+      background: white;
+      border: 1px solid #e5e7eb;
+      padding: 12px 16px;
+      border-radius: 4px 18px 18px 18px;
+      line-height: 1.7;
+      color: #111827;
+      white-space: pre-wrap;
+    }
+
+    /* 输入区域 */
+    #input-area {
+      width: 100%;
+      max-width: 760px;
+      display: flex;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    #input {
+      flex: 1;
+      padding: 12px 16px;
+      border: 1px solid #d1d5db;
+      border-radius: 24px;
+      font-size: 15px;
+      outline: none;
+      transition: border-color 0.2s;
+    }
+
+    #input:focus { border-color: #4f46e5; }
+
+    #send-btn {
+      padding: 12px 24px;
+      background: #4f46e5;
+      color: white;
+      border: none;
+      border-radius: 24px;
+      font-size: 15px;
+      cursor: pointer;
+      transition: background 0.2s;
+    }
+
+    #send-btn:hover { background: #4338ca; }
+    #send-btn:disabled { background: #a5b4fc; cursor: not-allowed; }
+
+    /* 调试面板：展示原始 SSE 数据 */
+    #debug {
+      width: 100%;
+      max-width: 760px;
+      margin-top: 16px;
+      background: #1e1e1e;
+      color: #9cdcfe;
+      font-family: 'Menlo', 'Consolas', monospace;
+      font-size: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      height: 160px;
+      overflow-y: auto;
+    }
+
+    #debug .label {
+      color: #888;
+      font-size: 11px;
+      margin-bottom: 6px;
+    }
+
+    .debug-line { padding: 1px 0; }
+    .debug-line.thinking { color: #ffd700; }
+    .debug-line.text { color: #9cdcfe; }
+    .debug-line.event { color: #c586c0; }
+  </style>
+</head>
+<body>
+
+<h2>AI Chat — Streaming + Thinking Demo</h2>
+
+<div id="chat"></div>
+
+<div id="input-area">
+  <input id="input" type="text" placeholder="输入消息，回车发送..." />
+  <button id="send-btn">发送</button>
+</div>
+
+<div id="debug">
+  <div class="label">▶ 原始 SSE 事件流（调试用）</div>
+</div>
+
+<script>
+  const chat = document.getElementById('chat')
+  const input = document.getElementById('input')
+  const sendBtn = document.getElementById('send-btn')
+  const debug = document.getElementById('debug')
+
+  // 追加调试日志
+  function log(text, type = '') {
+    const line = document.createElement('div')
+    line.className = `debug-line ${type}`
+    line.textContent = text
+    debug.appendChild(line)
+    debug.scrollTop = debug.scrollHeight
+  }
+
+  // 发送消息主函数
+  async function sendMessage() {
+    const text = input.value.trim()
+    if (!text) return
+
+    input.value = ''
+    sendBtn.disabled = true
+
+    // 1. 渲染用户气泡
+    const userBubble = document.createElement('div')
+    userBubble.className = 'msg-user'
+    userBubble.textContent = text
+    chat.appendChild(userBubble)
+
+    // 2. 创建 AI 回答容器
+    const aiMsg = document.createElement('div')
+    aiMsg.className = 'msg-ai'
+    chat.appendChild(aiMsg)
+
+    // 当前正在渲染的 thinking/text 块
+    let currentThinkingContent = null
+    let currentThinkingIcon = null
+    let currentTextBlock = null
+
+    // 3. 发起请求，获取 ReadableStream
+    const response = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text }),
+    })
+
+    // 4. 用 TextDecoderStream 读取流
+    //    ReadableStream 是浏览器原生 API，response.body 就是一个流
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+
+    let buffer = ''
+
+    while (true) {
+      const { done, value } = await reader.read() // 每次读取一个 chunk
+      if (done) break
+
+      buffer += value
+
+      // SSE 每条消息以 "\n\n" 结尾，按此分割
+      const lines = buffer.split('\n\n')
+      buffer = lines.pop() // 最后一个可能不完整，留到下次
+
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue
+
+        const raw = line.slice(6) // 去掉 "data: " 前缀
+        let event
+        try {
+          event = JSON.parse(raw)
+        } catch {
+          continue
+        }
+
+        // 5. 根据事件类型更新 UI
+        switch (event.type) {
+
+          case 'block_start':
+            if (event.blockType === 'thinking') {
+              // 创建思考块 DOM
+              const block = document.createElement('div')
+              block.className = 'thinking-block'
+
+              const header = document.createElement('div')
+              header.className = 'thinking-header'
+
+              const icon = document.createElement('div')
+              icon.className = 'thinking-icon'
+              currentThinkingIcon = icon
+
+              const label = document.createElement('span')
+              label.textContent = '思考中...'
+
+              const content = document.createElement('div')
+              content.className = 'thinking-content'
+              currentThinkingContent = content
+
+              // 点击 header 展开/折叠思考内容
+              header.onclick = () => content.classList.toggle('visible')
+
+              header.appendChild(icon)
+              header.appendChild(label)
+              block.appendChild(header)
+              block.appendChild(content)
+              aiMsg.appendChild(block)
+
+              log(`[block_start] type=thinking`, 'event')
+            } else if (event.blockType === 'text') {
+              // 创建文字块 DOM
+              currentTextBlock = document.createElement('div')
+              currentTextBlock.className = 'text-block'
+              aiMsg.appendChild(currentTextBlock)
+              log(`[block_start] type=text`, 'event')
+            }
+            break
+
+          case 'thinking_delta':
+            // 思考增量：追加到思考内容区
+            if (currentThinkingContent) {
+              currentThinkingContent.textContent += event.text
+            }
+            log(`[thinking_delta] "${event.text.slice(0, 30)}..."`, 'thinking')
+            break
+
+          case 'text_delta':
+            // 文字增量：追加到文字块
+            if (currentTextBlock) {
+              currentTextBlock.textContent += event.text
+            }
+            log(`[text_delta] "${event.text}"`, 'text')
+            break
+
+          case 'block_stop':
+            // 思考块结束：spinner 换成对勾
+            if (currentThinkingIcon) {
+              currentThinkingIcon.className = 'thinking-icon done'
+              currentThinkingIcon = null
+              currentThinkingContent = null
+            } else {
+              currentTextBlock = null
+            }
+            log(`[block_stop]`, 'event')
+            break
+
+          case 'done':
+            sendBtn.disabled = false
+            log(`[done] 流式传输完成`, 'event')
+            break
+
+          case 'error':
+            const errDiv = document.createElement('div')
+            errDiv.style.color = 'red'
+            errDiv.textContent = '错误：' + event.message
+            aiMsg.appendChild(errDiv)
+            sendBtn.disabled = false
+            log(`[error] ${event.message}`, 'event')
+            break
+        }
+
+        chat.scrollTop = chat.scrollHeight
+      }
+    }
+  }
+
+  sendBtn.onclick = sendMessage
+  input.onkeydown = (e) => { if (e.key === 'Enter') sendMessage() }
+</script>
+
+</body>
+</html>
